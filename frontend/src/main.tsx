@@ -1,98 +1,66 @@
-import React, {useEffect, useState} from 'react';
-import {createRoot} from 'react-dom/client';
+import { useCallback, useEffect, useState, type FormEvent } from 'react';
+import { createRoot } from 'react-dom/client';
+import { ActionIcon, Alert, AppShell, Badge, Burger, Button, Card, Container, Grid, Group, MantineProvider, Modal, NumberInput, Paper, PasswordInput, Progress, SimpleGrid, Skeleton, Stack, Table, Text, Textarea, TextInput, ThemeIcon, Title, Tooltip, createTheme } from '@mantine/core';
+import { Notifications, notifications } from '@mantine/notifications';
+import { Activity, AlertTriangle, Clock3, Fan, History, LayoutDashboard, Lightbulb, LockKeyhole, LogOut, Printer, Radio, RefreshCw, Router, Settings2, ShieldCheck } from 'lucide-react';
+import { ApiError, getConfig, getSession, getSnapshot, setExhaustMode, signIn, signOut, updateCooldown } from './api';
+import type { ConfigResponse, Exhaust, Printer as PrinterState, Session, Snapshot } from './types';
+import '@mantine/core/styles.css';
+import '@mantine/notifications/styles.css';
 import './style.css';
 
-type Printer = {activity:string,progress:number|null,last_live:string|null,cooldown_until:string|null,fault:string|null};
-type Exhaust = {desired_on:boolean,observed_on:boolean|null,override:string,override_until:string|null,error:string|null};
-type ConfigResponse = {revision:number,config:{exhausts:{id:string,cooldown_seconds:number,stale_after_seconds:number,idle_confirmation_seconds:number,recovery_cooldown_seconds:number}[]}};
-type Snapshot = {mode:string,mqtt_connected:boolean,source_online:boolean|null,printers:Record<string,Printer>,exhausts:Record<string,Exhaust>,events:{at:string,kind:string,detail:string}[]};
+const theme = createTheme({ primaryColor: 'cyan', colors: { cyan: ['#e9fbfc','#c8f2f5','#9ce7ec','#68d7df','#39c6d0','#1daab5','#138b96','#12727c','#135d66','#124e55'] }, fontFamily: 'Inter, ui-sans-serif, system-ui, sans-serif', headings: { fontFamily: 'Inter, ui-sans-serif, system-ui, sans-serif' }, defaultRadius: 'md' });
+type Page = 'overview' | 'printers' | 'exhaust' | 'activity' | 'settings';
+const navigation: { id: Page; label: string; icon: typeof LayoutDashboard }[] = [
+  { id:'overview',label:'Overview',icon:LayoutDashboard }, { id:'printers',label:'Printers',icon:Printer }, { id:'exhaust',label:'Exhaust & lights',icon:Fan }, { id:'activity',label:'Activity',icon:History }, { id:'settings',label:'Settings',icon:Settings2 },
+];
+const fmt = (value: string | null | undefined) => value ? new Date(value).toLocaleString(undefined,{dateStyle:'medium',timeStyle:'short'}) : 'Not available';
+const age = (value: string | null, now: number) => !value ? 'No live telemetry' : `${Math.max(0,Math.floor((now-new Date(value).getTime())/1000))}s ago`;
+const remaining = (value: string | null, now: number) => { if(!value)return 'None';const seconds=Math.max(0,Math.ceil((new Date(value).getTime()-now)/1000));return `${Math.floor(seconds/60)}m ${String(seconds%60).padStart(2,'0')}s`; };
+const describe = (value: string) => value.replace(/_/g,' ').replace(/\b\w/g,(letter:string)=>letter.toUpperCase());
+const errorText = (error: unknown) => error instanceof Error ? error.message : 'Something went wrong.';
 
-function App(){
-  const [data,setData]=useState<Snapshot|null>(null);
-  const [settings,setSettings]=useState<ConfigResponse|null>(null);
-  const [drafts,setDrafts]=useState<Record<string,number>>({});
-  const [error,setError]=useState('');
-  const [reasons,setReasons]=useState<Record<string,string>>({});
-  const [minutes,setMinutes]=useState<Record<string,number>>({});
-  async function refresh(){
-    try {
-      const [response,configResponse]=await Promise.all([fetch('/api/v1/snapshot'),fetch('/api/v1/config')]);
-      if(!response.ok || !configResponse.ok) throw Error(`HTTP ${response.status}/${configResponse.status}`);
-      setData(await response.json());
-      const nextSettings=await configResponse.json() as ConfigResponse;
-      setSettings(nextSettings);
-      setDrafts(previous=>{const next={...previous};for(const item of nextSettings.config.exhausts)if(!(item.id in next))next[item.id]=item.cooldown_seconds;return next});
-      setError('');
-    } catch(e){setError(String(e))}
-  }
-  useEffect(()=>{
-    refresh();
-    const timer=setInterval(refresh,3000);
-    const socket=new WebSocket(`wss://${window.location.host}/api/v1/ws`);
-    socket.onmessage=event=>{try{setData(JSON.parse(event.data) as Snapshot)}catch{}};
-    return()=>{clearInterval(timer);socket.close()};
-  },[]);
-  async function command(id:string,action:string,body?:unknown){
-    try {
-      const response=await fetch(`/api/v1/exhausts/${encodeURIComponent(id)}/${action}`,{
-        method:'POST',headers:body?{'Content-Type':'application/json'}:undefined,body:body?JSON.stringify(body):undefined
-      });
-      if(!response.ok){const detail=await response.json().catch(()=>({detail:`HTTP ${response.status}`}));throw Error(String(detail.detail))}
-      await refresh();
-    } catch(e){setError(String(e))}
-  }
-  async function saveCooldown(id:string){
-    if(!settings)return;
-    const value=drafts[id];
-    if(!Number.isInteger(value) || value<0 || value>86400){setError('Cooldown must be 0–86400 seconds.');return}
-    try{
-      const response=await fetch('/api/v1/config/exhaust',{method:'PATCH',headers:{'Content-Type':'application/json'},body:JSON.stringify({revision:settings.revision,exhaust_id:id,cooldown_seconds:value})});
-      if(!response.ok){const detail=await response.json();throw Error(String(detail.detail))}
-      await refresh();
-    }catch(e){setError(String(e))}
-  }
-  function maintenanceOff(id:string){
-    const reason=(reasons[id]||'').trim();
-    const duration=minutes[id]||5;
-    if(reason.length<8){setError('Maintenance OFF requires a reason of at least 8 characters.');return}
-    if(!window.confirm(`Temporarily turn ${id} OFF for ${duration} minutes? This bypasses the safety demand.`))return;
-    command(id,'force-off',{reason,minutes:duration});
-  }
-  return <main>
-    <header><h1>PrintRelay</h1><p>Local printer exhaust monitoring</p></header>
-    {error&&<p role="alert" className="error">{error}</p>}
-    {!data?<p>Loading…</p>:<>
-      <section className="summary"><span>Mode: <strong>{data.mode}</strong></span><span>MQTT: <strong>{data.mqtt_connected?'Connected':'Disconnected'}</strong></span><span>Bambuddy: <strong>{data.source_online===null?'Unverified':data.source_online?'Online':'Offline'}</strong></span></section>
-      {data.mode==='observe'&&<p className="notice">Observe mode: physical outputs are disabled.</p>}
-      <h2>Printers</h2><div className="cards">{Object.entries(data.printers).map(([id,p])=><article key={id}>
-        <h3>{id}</h3><p className="value">{p.activity}</p>
-        <p>Progress: {p.progress==null?'Unknown':`${p.progress}%`}</p>
-        <p>Last live: {p.last_live?new Date(p.last_live).toLocaleString():'Never'}</p>
-        <p>Cooldown until: {p.cooldown_until?new Date(p.cooldown_until).toLocaleString():'None'}</p>
-        {p.fault&&<p className="error">{p.fault}</p>}
-      </article>)}</div>
-      <h2>Exhausts</h2><div className="cards">{Object.entries(data.exhausts).map(([id,e])=><article key={id}>
-        <h3>{id}</h3><p className="value">{e.override==='FORCE_OFF'?'Maintenance OFF':e.desired_on?'ON required':'OFF permitted'}</p>
-        <p>Relay observed: {e.observed_on===null?'Unknown':e.observed_on?'ON':'OFF'}</p>
-        <p>Override: {e.override}{e.override_until?` until ${new Date(e.override_until).toLocaleString()}`:''}</p>
-        {e.error&&<p className="error">{e.error}</p>}
-        <div className="actions"><button onClick={()=>command(id,'force-on')}>Force ON</button><button onClick={()=>command(id,'auto')}>AUTO</button></div>
-        <div className="maintenance"><h4>Maintenance OFF</h4><p>Temporarily bypasses the safety demand. Automatically expires after 15 minutes or less; restart cancels it.</p>
-          <label>Reason <input value={reasons[id]||''} maxLength={300} onChange={event=>setReasons({...reasons,[id]:event.target.value})}/></label>
-          <label>Minutes <input type="number" min="1" max="15" value={minutes[id]||5} onChange={event=>setMinutes({...minutes,[id]:Number(event.target.value)})}/></label>
-          <button className="danger" onClick={()=>maintenanceOff(id)}>Request maintenance OFF</button>
-        </div>
-      </article>)}</div>
-      <h2>Configuration</h2><p>Timer changes are saved in SQLite and require observe mode. Existing cooldown deadlines are preserved.</p>
-      <div className="cards">{settings?.config.exhausts.map(item=><article key={item.id}>
-        <h3>{item.id}</h3><p>Revision {settings.revision}</p>
-        <label>Cooldown seconds <input type="number" min="0" max="86400" value={drafts[item.id]??item.cooldown_seconds} onChange={event=>setDrafts({...drafts,[item.id]:Number(event.target.value)})}/></label>
-        <p>Stale after {item.stale_after_seconds}s · idle confirmation {item.idle_confirmation_seconds}s · recovery cooldown {item.recovery_cooldown_seconds}s</p>
-        <button disabled={data.mode!=='observe'} onClick={()=>saveCooldown(item.id)}>Save cooldown</button>
-      </article>)}</div>
-      <h2>Recent events</h2><ul>{data.events.map((event,index)=><li key={index}>{new Date(event.at).toLocaleString()} · {event.kind} · {event.detail}</li>)}</ul>
-    </>}
-  </main>
+function Brand(){return <Group gap="sm" wrap="nowrap"><div className="brand-mark"><Fan size={22}/></div><div><Text fw={800} size="lg" lh={1.1}>PrintRelay</Text><Text size="xs" c="dimmed" mt={3}>LOCAL AUTOMATION</Text></div></Group>}
+function Heading({eyebrow,title,detail}:{eyebrow:string,title:string,detail?:string}){return <div><Text className="eyebrow">{eyebrow}</Text><Title order={2} mt={4}>{title}</Title>{detail&&<Text c="dimmed" mt={5}>{detail}</Text>}</div>}
+
+function Login({onLogin}:{onLogin:(session:Session)=>void}){
+  const [username,setUsername]=useState('');const [password,setPassword]=useState('');const [error,setError]=useState('');const [busy,setBusy]=useState(false);
+  async function submit(event:FormEvent){event.preventDefault();setBusy(true);setError('');try{onLogin(await signIn(username.trim(),password))}catch(failure){setError(errorText(failure));setPassword('')}finally{setBusy(false)}}
+  return <div className="login-screen"><div className="login-layout"><section className="login-story"><Brand/><div className="login-story-content"><Badge variant="light" color="cyan" size="lg">YOUR PRINT SPACE, AT A GLANCE</Badge><Title order={1} className="login-headline">A clear view of<br/><span>every print.</span></Title><Text className="login-copy">Monitor printer activity, ventilation demand, and lighting from one calm workspace on your own network.</Text><div className="login-visual" aria-hidden="true"><div className="visual-ring outer"/><div className="visual-ring inner"/><div className="visual-core"><Fan size={48}/></div><div className="visual-chip top"><Radio size={15}/> Live telemetry</div><div className="visual-chip bottom"><ShieldCheck size={15}/> Local control</div></div></div><Text size="xs" c="dimmed">PRIVATE DASHBOARD · YOUR LOCAL NETWORK</Text></section><section className="login-form-side"><Paper className="login-card" radius="xl" p="xl" withBorder><ThemeIcon variant="light" size={48} radius="md"><LockKeyhole size={24}/></ThemeIcon><Title order={2} mt="lg">Welcome back</Title><Text c="dimmed" mt={6} mb="xl">Sign in to your PrintRelay dashboard.</Text><form onSubmit={submit}><Stack gap="md">{error&&<Alert color="red" title="Could not sign in" icon={<AlertTriangle size={18}/>} role="alert">{error}</Alert>}<TextInput label="Username" placeholder="Your username" autoComplete="username" autoFocus size="md" value={username} onChange={e=>setUsername(e.currentTarget.value)} required/><PasswordInput label="Password" placeholder="Your password" autoComplete="current-password" size="md" value={password} onChange={e=>setPassword(e.currentTarget.value)} required/><Button type="submit" size="md" fullWidth loading={busy} mt="sm">Sign in</Button></Stack></form><Text size="sm" c="dimmed" mt="xl"><ShieldCheck size={15} className="inline-icon"/> Private 12-hour session on this device.</Text></Paper></section></div></div>
 }
 
-createRoot(document.getElementById('root')!).render(<App/>);
+function PrinterCard({id,printer,now}:{id:string,printer:PrinterState,now:number}){const active=['printing','preparing','paused'].includes(printer.activity);return <Card className="surface-card" radius="lg" p="lg" withBorder><Group justify="space-between" align="flex-start"><Group gap="sm"><ThemeIcon variant="light" size={42}><Printer size={20}/></ThemeIcon><div><Text fw={700}>{id}</Text><Text size="sm" c="dimmed">3D printer</Text></div></Group><Badge color={printer.fault||!printer.last_live?'grape':active?'cyan':'gray'} variant="light">{describe(printer.activity)}</Badge></Group><div className="printer-progress"><Group justify="space-between" mb={8}><Text size="sm" c="dimmed">Print progress</Text><Text size="sm" fw={700}>{printer.progress==null?'Unknown':`${Math.round(printer.progress)}%`}</Text></Group><Progress value={printer.progress??0} size="lg" radius="xl" animated={active&&printer.progress!=null}/></div><div className="card-detail-grid"><div><Text size="xs" c="dimmed">LAST TELEMETRY</Text><Text fw={600} size="sm" mt={4}>{age(printer.last_live,now)}</Text></div><div><Text size="xs" c="dimmed">COOLDOWN</Text><Text fw={600} size="sm" mt={4}>{remaining(printer.cooldown_until,now)}</Text></div></div>{printer.fault&&<Alert color="grape" mt="md" icon={<AlertTriangle size={16}/>}>{printer.fault}</Alert>}</Card>}
+
+function ExhaustCard({id,exhaust,mode,now,onMode}:{id:string,exhaust:Exhaust,mode:Snapshot['mode'],now:number,onMode:(id:string,mode:'auto'|'force-on'|'force-off',reason?:string,minutes?:number)=>Promise<void>}){
+  const [opened,setOpened]=useState(false);const [reason,setReason]=useState('');const [minutes,setMinutes]=useState<string|number>(5);const [busy,setBusy]=useState(false);const maintenance=exhaust.override==='FORCE_OFF';
+  async function confirm(){setBusy(true);try{await onMode(id,'force-off',reason.trim(),Number(minutes));setOpened(false);setReason('')}catch{/* The action already reports the failure. */}finally{setBusy(false)}}
+  return <><Card className="surface-card" radius="lg" p="lg" withBorder><Group justify="space-between" align="flex-start"><Group gap="sm"><ThemeIcon variant="light" color={maintenance?'orange':'cyan'} size={42}><Fan size={21}/></ThemeIcon><div><Text fw={700}>{id}</Text><Text size="sm" c="dimmed">Exhaust fan</Text></div></Group><Badge color={mode==='observe'?'gray':maintenance?'orange':exhaust.desired_on?'cyan':'teal'} variant="light">{mode==='observe'?'SIMULATED':maintenance?'MAINTENANCE OFF':exhaust.desired_on?'ON REQUIRED':'OFF PERMITTED'}</Badge></Group><div className="exhaust-state"><Text className="eyebrow">AUTOMATION DEMAND</Text><Title order={3} mt={5}>{maintenance?'Maintenance override':exhaust.desired_on?'Keep ventilation on':'Safe to turn off'}</Title><Text c="dimmed" size="sm" mt={8}>{mode==='observe'?'Physical control is disabled while PrintRelay observes.':exhaust.observed_on==null?'Relay state has not been confirmed.':`Relay observed ${exhaust.observed_on?'ON':'OFF'}.`}</Text></div><div className="card-detail-grid"><div><Text size="xs" c="dimmed">RELAY OBSERVED</Text><Text size="sm" fw={600} mt={4}>{exhaust.observed_on==null?'Unknown':exhaust.observed_on?'On':'Off'}</Text></div><div><Text size="xs" c="dimmed">CONTROL MODE</Text><Text size="sm" fw={600} mt={4}>{exhaust.override.replace('_',' ')}</Text></div></div>{maintenance&&<Alert color="orange" mt="md" icon={<Clock3 size={16}/>}>Returns to AUTO in {remaining(exhaust.override_until,now)}. Restart also cancels this override.</Alert>}{exhaust.error&&<Alert color="red" mt="md" icon={<AlertTriangle size={16}/>}>Device fault: {exhaust.error}</Alert>}<Group mt="lg" gap="sm"><Button variant={exhaust.override==='FORCE_ON'?'filled':'light'} onClick={()=>void onMode(id,'force-on').catch(()=>{})}>Force on</Button><Button variant={exhaust.override==='AUTO'?'filled':'light'} onClick={()=>void onMode(id,'auto').catch(()=>{})}>Auto</Button><Button variant="subtle" color="orange" onClick={()=>setOpened(true)}>Maintenance off</Button></Group></Card><Modal opened={opened} onClose={()=>setOpened(false)} title="Maintenance OFF" centered radius="lg"><Stack><Alert color="orange" icon={<AlertTriangle size={18}/>}>This temporarily bypasses the ventilation safety demand. Use only during attended maintenance.</Alert><Textarea label="Reason" description="Recorded in the activity log" placeholder="What are you doing?" minRows={3} maxLength={300} value={reason} onChange={e=>setReason(e.currentTarget.value)}/><NumberInput label="Duration" description="Returns to AUTO automatically" min={1} max={15} clampBehavior="strict" suffix=" minutes" value={minutes} onChange={setMinutes}/><Group justify="flex-end"><Button variant="default" onClick={()=>setOpened(false)}>Cancel</Button><Button color="orange" loading={busy} disabled={reason.trim().length<8||!Number.isInteger(Number(minutes))||Number(minutes)<1||Number(minutes)>15} onClick={()=>void confirm()}>Confirm temporary OFF</Button></Group></Stack></Modal></>
+}
+
+function EventsTable({events}:{events:Snapshot['events']}){if(!events.length)return <Paper className="empty-state" p="xl" withBorder radius="lg"><History size={28}/><Title order={3} mt="md">No activity yet</Title><Text c="dimmed" mt={6}>Events appear as telemetry and controls are used.</Text></Paper>;return <Paper className="surface-card table-card" radius="lg" withBorder><Table.ScrollContainer minWidth={620}><Table verticalSpacing="md" highlightOnHover><Table.Thead><Table.Tr><Table.Th>Time</Table.Th><Table.Th>Type</Table.Th><Table.Th>Details</Table.Th></Table.Tr></Table.Thead><Table.Tbody>{events.map((event,index)=><Table.Tr key={`${event.at}-${index}`}><Table.Td className="time-cell">{fmt(event.at)}</Table.Td><Table.Td><Badge variant="light" color={event.kind.includes('error')?'red':event.kind.includes('override')?'orange':'cyan'}>{describe(event.kind)}</Badge></Table.Td><Table.Td>{event.detail}</Table.Td></Table.Tr>)}</Table.Tbody></Table></Table.ScrollContainer></Paper>}
+
+function SettingsPage({config,mode,session,reload}:{config:ConfigResponse|null,mode:Snapshot['mode'],session:Session,reload:()=>Promise<void>}){
+  const [drafts,setDrafts]=useState<Record<string,string|number>>({});const [saving,setSaving]=useState<string|null>(null);
+  useEffect(()=>{if(config)setDrafts(previous=>{const next={...previous};for(const item of config.config.exhausts)if(!(item.id in next))next[item.id]=Math.round(item.cooldown_seconds/60);return next})},[config]);
+  async function save(id:string){if(!config)return;const minutes=Number(drafts[id]);if(!Number.isInteger(minutes)||minutes<0||minutes>1440){notifications.show({color:'red',title:'Invalid duration',message:'Enter a whole number from 0 to 1,440 minutes.'});return}setSaving(id);try{await updateCooldown(session,config.revision,id,minutes*60);await reload();notifications.show({color:'teal',title:'Cooldown saved',message:'Existing deadlines were preserved.'})}catch(error){notifications.show({color:'red',title:'Could not save',message:errorText(error)})}finally{setSaving(null)}}
+  return <Stack gap="xl"><Heading eyebrow="PREFERENCES" title="Settings" detail="Review devices and adjust the post-print ventilation window."/><Alert color="blue" icon={<ShieldCheck size={18}/>}>Timer changes are available in observe mode. Device identity and automation mode are managed in the protected VM configuration.</Alert><SimpleGrid cols={{base:1,md:2}} spacing="lg"><Card className="surface-card" p="lg" radius="lg" withBorder><Group gap="sm" mb="lg"><ThemeIcon variant="light" size={40}><Fan size={20}/></ThemeIcon><div><Text fw={700}>Exhaust cooldown</Text><Text c="dimmed" size="sm">Ventilation time after a print</Text></div></Group><Stack>{config?.config.exhausts.map(item=><div key={item.id}><NumberInput label={item.id} description="Minutes after completion, failure, or cancellation" min={0} max={1440} clampBehavior="strict" value={drafts[item.id]??Math.round(item.cooldown_seconds/60)} onChange={value=>setDrafts({...drafts,[item.id]:value})} disabled={mode!=='observe'}/><Group justify="space-between" mt="sm"><Text size="xs" c="dimmed">Current: {Math.round(item.cooldown_seconds/60)} minutes</Text><Button size="sm" loading={saving===item.id} disabled={mode!=='observe'||Number(drafts[item.id])===Math.round(item.cooldown_seconds/60)} onClick={()=>void save(item.id)}>Save changes</Button></Group></div>)}</Stack></Card><Card className="surface-card" p="lg" radius="lg" withBorder><Group gap="sm" mb="lg"><ThemeIcon variant="light" size={40}><Settings2 size={20}/></ThemeIcon><div><Text fw={700}>Automation safeguards</Text><Text c="dimmed" size="sm">Current thresholds</Text></div></Group>{config?.config.exhausts.map(item=><div className="settings-rows" key={item.id}><span>Telemetry stale after</span><strong>{item.stale_after_seconds}s</strong><span>Idle confirmation</span><strong>{item.idle_confirmation_seconds}s</strong><span>Unknown-state recovery</span><strong>{Math.round(item.recovery_cooldown_seconds/60)} min</strong></div>)}</Card></SimpleGrid><Card className="surface-card" p="lg" radius="lg" withBorder><Heading eyebrow="MAPPINGS" title="Configured devices"/><SimpleGrid cols={{base:1,sm:2,lg:3}} mt="lg">{config?.config.printers.map(item=><Paper className="device-tile" p="md" key={item.id}><Printer size={19}/><Text fw={700} mt="sm">{item.name}</Text><Text size="xs" c="dimmed">{item.serial.startsWith('REPLACE_')?'Serial not configured':`ID ${item.id}`}</Text></Paper>)}{config?.config.exhausts.map(item=><Paper className="device-tile" p="md" key={item.id}><Fan size={19}/><Text fw={700} mt="sm">{item.id}</Text><Text size="xs" c="dimmed">{item.driver==='mock'?'Mock driver · no physical control':item.driver}</Text></Paper>)}{config?.config.indicators.map(item=><Paper className="device-tile" p="md" key={item.id}><Lightbulb size={19}/><Text fw={700} mt="sm">{item.id}</Text><Text size="xs" c="dimmed">{item.driver==='mock'?'Mock indicator':item.driver}</Text></Paper>)}</SimpleGrid></Card></Stack>
+}
+
+function Dashboard({session,onExpired}:{session:Session,onExpired:()=>void}){
+  const [page,setPage]=useState<Page>('overview');const [navOpen,setNavOpen]=useState(false);const [snapshot,setSnapshot]=useState<Snapshot|null>(null);const [config,setConfig]=useState<ConfigResponse|null>(null);const [connection,setConnection]=useState<'live'|'polling'>('polling');const [now,setNow]=useState(Date.now());const [signingOut,setSigningOut]=useState(false);
+  const reload=useCallback(async()=>{try{const [nextSnapshot,nextConfig]=await Promise.all([getSnapshot(),getConfig()]);setSnapshot(nextSnapshot);setConfig(nextConfig)}catch(error){if(error instanceof ApiError&&error.status===401)onExpired();else notifications.show({color:'red',title:'Connection problem',message:errorText(error)})}},[onExpired]);
+  useEffect(()=>{void reload();const clock=window.setInterval(()=>setNow(Date.now()),1000);const polling=window.setInterval(()=>{if(document.visibilityState==='visible')void reload()},15000);let socket:WebSocket|null=null;try{socket=new WebSocket(`wss://${window.location.host}/api/v1/ws`);socket.onopen=()=>setConnection('live');socket.onmessage=event=>{try{setSnapshot(JSON.parse(event.data) as Snapshot)}catch{}};socket.onclose=()=>setConnection('polling');socket.onerror=()=>setConnection('polling')}catch{setConnection('polling')}return()=>{clearInterval(clock);clearInterval(polling);socket?.close()}},[reload]);
+  async function modeAction(id:string,mode:'auto'|'force-on'|'force-off',reason?:string,minutes?:number){try{await setExhaustMode(session,id,mode,reason,minutes);await reload();notifications.show({color:mode==='force-off'?'orange':'teal',title:'Control updated',message:`${id}: ${mode.replace('-',' ')}`})}catch(error){if(error instanceof ApiError&&error.status===401)onExpired();notifications.show({color:'red',title:'Control failed',message:errorText(error)});throw error}}
+  async function logout(){setSigningOut(true);try{await signOut(session);onExpired()}catch(error){notifications.show({color:'red',title:'Could not sign out',message:errorText(error)})}finally{setSigningOut(false)}}
+  const printers=Object.entries(snapshot?.printers??{});const exhausts=Object.entries(snapshot?.exhausts??{});const selected=navigation.find(item=>item.id===page)!;
+  return <AppShell header={{height:76}} navbar={{width:248,breakpoint:'sm',collapsed:{mobile:!navOpen}}} padding={0} className="dashboard-shell"><AppShell.Header className="app-header"><Group h="100%" px={{base:'md',sm:'xl'}} justify="space-between"><Group gap="md"><Burger opened={navOpen} onClick={()=>setNavOpen(value=>!value)} hiddenFrom="sm" size="sm"/><Brand/></Group><Group gap="sm"><Tooltip label={connection==='live'?'Live WebSocket updates':'Polling for updates'}><Badge variant="light" color={connection==='live'?'teal':'gray'} leftSection={<span className="status-dot"/>}>{connection==='live'?'Live':'Polling'}</Badge></Tooltip><Badge variant="outline" color={snapshot?.mode==='armed'?'teal':'gray'} visibleFrom="xs">{snapshot?.mode==='armed'?'Armed':'Observe mode'}</Badge><Text className="header-username" size="sm" fw={600}>{session.username}</Text><Tooltip label="Sign out"><ActionIcon variant="subtle" color="gray" size="lg" onClick={()=>void logout()} loading={signingOut} aria-label="Sign out"><LogOut size={19}/></ActionIcon></Tooltip></Group></Group></AppShell.Header><AppShell.Navbar className="app-navbar" p="md"><div className="nav-intro"><Text className="eyebrow">WORKSPACE</Text><Text size="sm" c="dimmed" mt={6}>Your print environment</Text></div><Stack gap={4} mt="xl">{navigation.map(item=><button key={item.id} className={`nav-item ${page===item.id?'nav-item-active':''}`} onClick={()=>{setPage(item.id);setNavOpen(false)}}><item.icon size={19}/><span>{item.label}</span></button>)}</Stack><div className="nav-bottom"><div className="nav-help"><ShieldCheck size={18}/><div><Text size="sm" fw={700}>Local by design</Text><Text size="xs" c="dimmed">Automation stays on this VM.</Text></div></div><Text size="xs" c="dimmed" mt="md">PrintRelay v0.1</Text></div></AppShell.Navbar><AppShell.Main className="app-main"><Container size="xl" className="main-container"><Group justify="space-between" align="flex-start" mb="xl"><div><Text className="eyebrow">PRINTRELAY / {selected.label.toUpperCase()}</Text><Title order={1} mt={5}>{page==='overview'?'Good to see you.':selected.label}</Title>{page==='overview'&&<Text c="dimmed" mt={6}>Here’s what is happening across your print space.</Text>}</div><Button variant="light" leftSection={<RefreshCw size={17}/>} onClick={()=>void reload()}>Refresh</Button></Group>{snapshot?.mode==='observe'&&<Alert className="observe-banner" color="blue" icon={<ShieldCheck size={20}/>} title="Observe mode is active" mb="xl">PrintRelay is monitoring and simulating decisions. Physical fan and lights remain off limits until devices are installed, identified, and armed.</Alert>}{!snapshot?<Stack><SimpleGrid cols={{base:1,sm:3}}>{[1,2,3].map(value=><Skeleton key={value} h={130} radius="lg"/>)}</SimpleGrid><Skeleton h={300} radius="lg"/></Stack>:<>
+    {page==='overview'&&<Stack gap="xl"><SimpleGrid cols={{base:1,sm:3}} spacing="lg"><Paper className="metric-card" p="lg" radius="lg" withBorder><Group justify="space-between"><Text size="sm" c="dimmed">MQTT broker</Text><Router size={20}/></Group><Title order={3} mt="lg">{snapshot.mqtt_connected?'Connected':'Disconnected'}</Title><Text size="sm" c="dimmed" mt={4}>Shared message bus</Text></Paper><Paper className="metric-card" p="lg" radius="lg" withBorder><Group justify="space-between"><Text size="sm" c="dimmed">Bambuddy source</Text><Activity size={20}/></Group><Title order={3} mt="lg">{snapshot.source_online===null?'Unverified':snapshot.source_online?'Online':'Offline'}</Title><Text size="sm" c="dimmed" mt={4}>Printer telemetry publisher</Text></Paper><Paper className="metric-card" p="lg" radius="lg" withBorder><Group justify="space-between"><Text size="sm" c="dimmed">Exhaust demand</Text><Fan size={20}/></Group><Title order={3} mt="lg">{exhausts.some(([,value])=>value.desired_on)?'On required':'No demand'}</Title><Text size="sm" c="dimmed" mt={4}>{snapshot.mode==='observe'?'Simulation only':'Based on printer state'}</Text></Paper></SimpleGrid><div><Group justify="space-between" mb="md"><Heading eyebrow="CURRENT STATE" title="Printers"/><Button variant="subtle" onClick={()=>setPage('printers')}>View all</Button></Group><SimpleGrid cols={{base:1,lg:2}} spacing="lg">{printers.map(([id,value])=><PrinterCard key={id} id={id} printer={value} now={now}/>)}</SimpleGrid></div><Grid gutter="lg"><Grid.Col span={{base:12,lg:7}}><Group justify="space-between" mb="md"><Heading eyebrow="VENTILATION" title="Exhaust control"/><Button variant="subtle" onClick={()=>setPage('exhaust')}>View all</Button></Group><Stack>{exhausts.map(([id,value])=><ExhaustCard key={id} id={id} exhaust={value} mode={snapshot.mode} now={now} onMode={modeAction}/>)}</Stack></Grid.Col><Grid.Col span={{base:12,lg:5}}><Heading eyebrow="RECENT CHANGES" title="Activity"/><div style={{marginTop:16}}><EventsTable events={snapshot.events.slice(0,5)}/></div></Grid.Col></Grid></Stack>}
+    {page==='printers'&&<Stack gap="lg"><Text c="dimmed">Live printer state, progress, telemetry freshness, and cooldown obligations.</Text><SimpleGrid cols={{base:1,lg:2}} spacing="lg">{printers.map(([id,value])=><PrinterCard key={id} id={id} printer={value} now={now}/>)}</SimpleGrid></Stack>}
+    {page==='exhaust'&&<Stack gap="lg"><Text c="dimmed">Control ventilation independently from the LED indicator. Overrides are recorded in activity.</Text><SimpleGrid cols={{base:1,lg:2}} spacing="lg">{exhausts.map(([id,value])=><ExhaustCard key={id} id={id} exhaust={value} mode={snapshot.mode} now={now} onMode={modeAction}/>)}<Card className="surface-card" radius="lg" p="lg" withBorder><Group gap="sm"><ThemeIcon variant="light" color="violet" size={42}><Lightbulb size={20}/></ThemeIcon><div><Text fw={700}>LED indicator</Text><Text size="sm" c="dimmed">WLED output</Text></div></Group><div className="exhaust-state"><Title order={3}>Not connected</Title><Text size="sm" c="dimmed" mt={8}>The WLED controller is not installed yet. Print state and progress will appear here when connected.</Text></div><Badge color="gray" variant="light">MOCK INDICATOR</Badge></Card></SimpleGrid></Stack>}
+    {page==='activity'&&<Stack gap="lg"><Text c="dimmed">A running history of telemetry, overrides, configuration changes, and faults.</Text><EventsTable events={snapshot.events}/></Stack>}
+    {page==='settings'&&<SettingsPage config={config} mode={snapshot.mode} session={session} reload={reload}/>}
+  </>}</Container></AppShell.Main></AppShell>
+}
+
+function Root(){const [session,setSession]=useState<Session|null|'loading'>('loading');const onExpired=useCallback(()=>setSession(null),[]);useEffect(()=>{getSession().then(setSession).catch(()=>setSession(null))},[]);return <MantineProvider theme={theme} defaultColorScheme="dark"><Notifications position="top-right"/>{session==='loading'?<div className="boot-screen"><Brand/><Skeleton h={300} w={380} radius="lg" mt="xl"/></div>:session?<Dashboard session={session} onExpired={onExpired}/>:<Login onLogin={setSession}/>}</MantineProvider>}
+createRoot(document.getElementById('root')!).render(<Root/>);

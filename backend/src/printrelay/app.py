@@ -1,23 +1,21 @@
 from __future__ import annotations
 import asyncio
 import json
-import hashlib
 import hmac
 import os
-import secrets
 import sqlite3
-from dataclasses import asdict
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from contextlib import asynccontextmanager
 from fastapi import FastAPI, HTTPException, Request, Depends, WebSocket, WebSocketDisconnect
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, ConfigDict, Field
 import paho.mqtt.client as mqtt
 from .config import load, Config
 from .domain import PrinterState, normalize
 from .drivers import MockPlug, TasmotaHTTPPlug, TasmotaMQTTPlug, WLED
+from .auth import COOKIE_NAME, SESSION_SECONDS, SessionAuth, TooManyAttempts
 
 UTC = timezone.utc
 CONFIG_PATH = os.getenv('PRINTRELAY_CONFIG', '/etc/printrelay/config.yaml')
@@ -56,6 +54,7 @@ class Engine:
         self.db.execute('create table if not exists state (id text primary key, data text)')
         self.db.execute('create table if not exists overrides (id text primary key, mode text)')
         self.db.commit()
+        self.auth = SessionAuth(self.db, ADMIN_USERNAME, ADMIN_FILE)
         for id, mode in self.db.execute('select id,mode from overrides'):
             if id in self.overrides and mode == 'FORCE_ON': self.overrides[id] = mode
         for id, data in self.db.execute('select id,data from state'):
@@ -212,24 +211,49 @@ async def lifespan(app):
 
 app = FastAPI(title='PrintRelay', lifespan=lifespan)
 
-def authorized_header(header: str) -> bool:
-    import base64
-    try:
-        scheme, encoded = header.split(' ',1)
-        username, password = base64.b64decode(encoded).decode().split(':',1)
-        iterations, salt, expected = Path(ADMIN_FILE).read_text().strip().split('$')
-        actual = hashlib.pbkdf2_hmac('sha256', password.encode(), bytes.fromhex(salt), int(iterations))
-        return scheme.lower() == 'basic' and secrets.compare_digest(username, ADMIN_USERNAME) and hmac.compare_digest(actual,bytes.fromhex(expected))
-    except Exception:
-        return False
+def require_origin(request: Request):
+    if request.headers.get('origin') != f'https://{request.headers.get("host")}':
+        raise HTTPException(403, 'invalid origin')
 
-def auth(request: Request):
+async def auth(request: Request):
+    token = request.cookies.get(COOKIE_NAME)
+    if not engine.auth.valid(token):
+        raise HTTPException(401, 'sign in required')
     if request.method not in ('GET', 'HEAD'):
-        origin = request.headers.get('origin')
-        if origin != f'https://{request.headers.get("host")}':
-            raise HTTPException(403, 'invalid origin')
-    if authorized_header(request.headers.get('authorization', '')): return
-    raise HTTPException(401, 'authentication required', headers={'WWW-Authenticate':'Basic realm="PrintRelay"'})
+        require_origin(request)
+        supplied = request.headers.get('x-csrf-token', '')
+        if not hmac.compare_digest(supplied, engine.auth.csrf(token)):
+            raise HTTPException(403, 'invalid session token')
+
+class LoginRequest(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+    username: str = Field(min_length=1, max_length=64)
+    password: str = Field(min_length=1, max_length=1024)
+
+@app.post('/api/v1/auth/login')
+async def login(request: Request, body: LoginRequest):
+    require_origin(request)
+    try:
+        result = engine.auth.login(body.username, body.password, request.client.host if request.client else 'unknown')
+    except TooManyAttempts:
+        raise HTTPException(429, 'too many attempts; try again in five minutes')
+    if not result:
+        raise HTTPException(401, 'incorrect username or password')
+    token, expires = result
+    response = JSONResponse({'username': engine.auth.username, 'csrf_token': engine.auth.csrf(token), 'expires_at': expires})
+    response.set_cookie(COOKIE_NAME, token, max_age=SESSION_SECONDS, httponly=True, secure=True, samesite='strict', path='/')
+    return response
+
+@app.get('/api/v1/auth/session', dependencies=[Depends(auth)])
+async def session(request: Request):
+    return {'username': engine.auth.username, 'csrf_token': engine.auth.csrf(request.cookies[COOKIE_NAME])}
+
+@app.post('/api/v1/auth/logout', dependencies=[Depends(auth)])
+async def logout(request: Request):
+    engine.auth.logout(request.cookies.get(COOKIE_NAME))
+    response = JSONResponse({'signed_out': True})
+    response.delete_cookie(COOKIE_NAME, path='/', secure=True, httponly=True, samesite='strict')
+    return response
 
 @app.get('/health/live')
 def live(): return {'status':'alive'}
@@ -249,12 +273,16 @@ async def snapshot():
 async def stream(websocket: WebSocket):
     origin = websocket.headers.get('origin')
     host = websocket.headers.get('host')
-    if origin != f'https://{host}' or not authorized_header(websocket.headers.get('authorization', '')):
+    token = websocket.cookies.get(COOKIE_NAME)
+    if origin != f'https://{host}' or not engine.auth.valid(token):
         await websocket.close(code=1008)
         return
     await websocket.accept()
     try:
         while True:
+            if not engine.auth.valid(token):
+                await websocket.close(code=1008)
+                return
             await websocket.send_json(await snapshot())
             await asyncio.sleep(3)
     except WebSocketDisconnect:
@@ -340,4 +368,4 @@ STATIC = Path('/app/static')
 if STATIC.exists():
     app.mount('/assets', StaticFiles(directory=STATIC/'assets'), name='assets')
     @app.get('/')
-    def index(request: Request, _: None = Depends(auth)): return FileResponse(STATIC/'index.html')
+    def index(): return FileResponse(STATIC/'index.html')
