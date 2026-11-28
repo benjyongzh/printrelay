@@ -7,14 +7,15 @@ import os
 import secrets
 import sqlite3
 from dataclasses import asdict
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from contextlib import asynccontextmanager
 from fastapi import FastAPI, HTTPException, Request, Depends
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel, ConfigDict, Field
 import paho.mqtt.client as mqtt
-from .config import load
+from .config import load, Config
 from .domain import PrinterState, normalize
 from .drivers import MockPlug, TasmotaHTTPPlug, WLED
 
@@ -25,6 +26,16 @@ ADMIN_FILE = os.getenv('PRINTRELAY_ADMIN_HASH_FILE', '/run/secrets/admin_hash')
 class Engine:
     def __init__(self):
         self.config = load(CONFIG_PATH)
+        self.db = sqlite3.connect(self.config.storage.sqlite_path)
+        self.db.execute('create table if not exists config_overrides (id text primary key, data text not null)')
+        self.db.execute('create table if not exists config_revision (singleton integer primary key check(singleton=1), revision integer not null)')
+        self.db.execute('insert or ignore into config_revision values (1,1)')
+        self.config_revision = self.db.execute('select revision from config_revision where singleton=1').fetchone()[0]
+        for id, data in self.db.execute('select id,data from config_overrides'):
+            exhaust = next((e for e in self.config.exhausts if e.id == id), None)
+            if exhaust:
+                for key, value in json.loads(data).items(): setattr(exhaust, key, value)
+        self.config = Config.model_validate(self.config.model_dump())
         self.states = {p.id: PrinterState() for p in self.config.printers}
         self.plugs = {e.id: MockPlug() if e.driver == 'mock' else TasmotaHTTPPlug(e.host) for e in self.config.exhausts}
         self.leds = {i.id: WLED(i.host, i.led_count, i.brightness) for i in self.config.indicators if i.driver == 'wled'}
@@ -32,9 +43,9 @@ class Engine:
         self.desired = {e.id: True for e in self.config.exhausts}
         self.observed = {e.id: None for e in self.config.exhausts}
         self.overrides = {e.id: 'AUTO' for e in self.config.exhausts}
+        self.force_off_until = {e.id: None for e in self.config.exhausts}
         self.errors = {}
         self.queue = asyncio.Queue(maxsize=1000)
-        self.db = sqlite3.connect(self.config.storage.sqlite_path)
         self.db.execute('create table if not exists events (id integer primary key, at text, kind text, detail text)')
         self.db.execute('create table if not exists state (id text primary key, data text)')
         self.db.execute('create table if not exists overrides (id text primary key, mode text)')
@@ -102,19 +113,28 @@ class Engine:
                     await self.receive(*self.queue.get_nowait())
                 now = datetime.now(UTC)
                 for e in self.config.exhausts:
+                    if self.overrides[e.id] == 'FORCE_OFF' and self.force_off_until[e.id] and now >= self.force_off_until[e.id]:
+                        self.overrides[e.id] = 'AUTO'
+                        self.force_off_until[e.id] = None
+                        self.event('override_expired', e.id)
                     associated = [self.states[p.id] for p in self.config.printers if p.exhaust_id == e.id]
                     demand = not self.mqtt_connected or self.source_online is False or not associated or any(s.demands_on(now, e.stale_after_seconds, e.idle_confirmation_seconds) for s in associated)
-                    desired = demand or self.overrides[e.id] == 'FORCE_ON'
+                    manual_off = self.overrides[e.id] == 'FORCE_OFF' and self.force_off_until[e.id] and now < self.force_off_until[e.id]
+                    desired = False if manual_off else demand or self.overrides[e.id] == 'FORCE_ON'
                     self.desired[e.id] = desired
                     if self.config.mode != 'armed': continue
                     try:
                         if not desired:
                             now2 = datetime.now(UTC)
-                            if not self.mqtt_connected or self.source_online is False or not self.queue.empty() or self.overrides[e.id] == 'FORCE_ON' or any(s.demands_on(now2, e.stale_after_seconds, e.idle_confirmation_seconds) for s in associated): continue
+                            manual_off = self.overrides[e.id] == 'FORCE_OFF' and self.force_off_until[e.id] and now2 < self.force_off_until[e.id]
+                            if not manual_off and (not self.mqtt_connected or self.source_online is False or not self.queue.empty() or self.overrides[e.id] == 'FORCE_ON' or any(s.demands_on(now2, e.stale_after_seconds, e.idle_confirmation_seconds) for s in associated)): continue
                         observed = await self.plugs[e.id].get_state()
                         self.observed[e.id] = observed
                         if observed is not desired:
-                            if not desired and (not self.queue.empty() or self.overrides[e.id] == 'FORCE_ON' or any(s.demands_on(datetime.now(UTC), e.stale_after_seconds, e.idle_confirmation_seconds) for s in associated)): continue
+                            current = datetime.now(UTC)
+                            manual_off = self.overrides[e.id] == 'FORCE_OFF' and self.force_off_until[e.id] and current < self.force_off_until[e.id]
+                            if not desired and not manual_off and (not self.queue.empty() or self.overrides[e.id] == 'FORCE_ON' or any(s.demands_on(current, e.stale_after_seconds, e.idle_confirmation_seconds) for s in associated)): continue
+                            if not desired and self.overrides[e.id] == 'FORCE_OFF' and not manual_off: continue
                             await self.plugs[e.id].set_power(desired)
                             self.observed[e.id] = await self.plugs[e.id].get_state()
                             self.event('relay', f'{e.id}: {desired} observed={self.observed[e.id]}')
@@ -213,13 +233,55 @@ async def snapshot():
     now = datetime.now(UTC)
     return {'mode':engine.config.mode,'mqtt_connected':engine.mqtt_connected,'source_online':engine.source_online,
             'printers':{id:{'activity':s.activity,'progress':s.progress,'last_live':s.last_live,'cooldown_until':s.cooldown_until,'recovery_until':s.recovery_until,'fault':s.fault} for id,s in engine.states.items()},
-            'exhausts':{id:{'desired_on':engine.desired[id],'observed_on':engine.observed[id],'override':engine.overrides[id],'error':engine.errors.get(id)} for id in engine.plugs},
+            'exhausts':{id:{'desired_on':engine.desired[id],'observed_on':engine.observed[id],'override':engine.overrides[id],'override_until':engine.force_off_until[id],'error':engine.errors.get(id)} for id in engine.plugs},
             'events':[{'at':at,'kind':kind,'detail':detail} for at,kind,detail in engine.db.execute('select at,kind,detail from events order by id desc limit 50')]}
+
+@app.get('/api/v1/config', dependencies=[Depends(auth)])
+async def get_config():
+    return {'revision': engine.config_revision, 'config': engine.config.model_dump()}
+
+class ExhaustTuning(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+    revision: int = Field(ge=1)
+    exhaust_id: str
+    cooldown_seconds: int | None = Field(None, ge=0, le=86400)
+    stale_after_seconds: int | None = Field(None, ge=10, le=3600)
+    idle_confirmation_seconds: int | None = Field(None, ge=0, le=3600)
+    recovery_cooldown_seconds: int | None = Field(None, ge=0, le=86400)
+
+@app.patch('/api/v1/config/exhaust', dependencies=[Depends(auth)])
+async def tune_exhaust(body: ExhaustTuning):
+    if engine.config.mode != 'observe': raise HTTPException(409, 'enter observe mode before changing configuration')
+    if body.revision != engine.config_revision: raise HTTPException(409, 'configuration revision changed; reload and retry')
+    candidate = engine.config.model_copy(deep=True)
+    exhaust = next((e for e in candidate.exhausts if e.id == body.exhaust_id), None)
+    if not exhaust: raise HTTPException(404, 'unknown exhaust')
+    updates = body.model_dump(exclude_none=True, exclude={'revision', 'exhaust_id'})
+    if not updates: raise HTTPException(422, 'no changes requested')
+    for key, value in updates.items(): setattr(exhaust, key, value)
+    candidate = Config.model_validate(candidate.model_dump())
+    existing = engine.db.execute('select data from config_overrides where id=?', (body.exhaust_id,)).fetchone()
+    merged = json.loads(existing[0]) if existing else {}
+    merged.update(updates)
+    engine.db.execute('insert or replace into config_overrides values (?,?)', (body.exhaust_id, json.dumps(merged)))
+    engine.db.execute('update config_revision set revision=revision+1 where singleton=1')
+    engine.db.commit()
+    engine.config = candidate
+    engine.config_revision += 1
+    for printer in engine.config.printers:
+        if printer.exhaust_id == body.exhaust_id:
+            state = engine.states[printer.id]
+            state.idle_samples = 0
+            state.idle_since = None
+            state.fault = 'configuration changed; awaiting fresh telemetry'
+    engine.event('config_updated', f'{body.exhaust_id}: {list(updates)}')
+    return {'revision': engine.config_revision, 'exhaust': exhaust.model_dump()}
 
 @app.post('/api/v1/exhausts/{id}/force-on', dependencies=[Depends(auth)])
 async def force_on(id: str):
     if id not in engine.plugs: raise HTTPException(404)
     engine.overrides[id] = 'FORCE_ON'
+    engine.force_off_until[id] = None
     engine.db.execute('insert or replace into overrides values (?,?)', (id, 'FORCE_ON'))
     engine.db.commit()
     engine.event('override',f'{id}: FORCE_ON')
@@ -229,10 +291,26 @@ async def force_on(id: str):
 async def auto(id: str):
     if id not in engine.plugs: raise HTTPException(404)
     engine.overrides[id] = 'AUTO'
+    engine.force_off_until[id] = None
     engine.db.execute('insert or replace into overrides values (?,?)', (id, 'AUTO'))
     engine.db.commit()
     engine.event('override',f'{id}: AUTO')
     return {'override':'AUTO'}
+
+class ForceOffRequest(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+    reason: str = Field(min_length=8, max_length=300)
+    minutes: int = Field(ge=1, le=15)
+
+@app.post('/api/v1/exhausts/{id}/force-off', dependencies=[Depends(auth)])
+async def force_off(id: str, body: ForceOffRequest):
+    if id not in engine.plugs: raise HTTPException(404)
+    engine.overrides[id] = 'FORCE_OFF'
+    engine.force_off_until[id] = datetime.now(UTC) + timedelta(minutes=body.minutes)
+    engine.db.execute('insert or replace into overrides values (?,?)', (id, 'AUTO'))
+    engine.db.commit()
+    engine.event('maintenance_force_off', f'{id}: {body.minutes} min; reason={body.reason}')
+    return {'override':'FORCE_OFF','until':engine.force_off_until[id]}
 
 STATIC = Path('/app/static')
 if STATIC.exists():

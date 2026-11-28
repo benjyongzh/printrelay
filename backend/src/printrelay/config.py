@@ -2,16 +2,19 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Literal
 import yaml
-from pydantic import BaseModel, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
-class Printer(BaseModel):
+class StrictModel(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+
+class Printer(StrictModel):
     id: str
     name: str
     serial: str
     exhaust_id: str
     indicator_id: str | None = None
 
-class Exhaust(BaseModel):
+class Exhaust(StrictModel):
     id: str
     driver: Literal['mock', 'tasmota_http'] = 'mock'
     host: str | None = None
@@ -20,14 +23,14 @@ class Exhaust(BaseModel):
     idle_confirmation_seconds: int = Field(10, ge=0, le=3600)
     recovery_cooldown_seconds: int = Field(1800, ge=0, le=86400)
 
-class Indicator(BaseModel):
+class Indicator(StrictModel):
     id: str
     driver: Literal['mock', 'wled'] = 'mock'
     host: str | None = None
     led_count: int = Field(60, ge=1, le=4096)
     brightness: int = Field(128, ge=0, le=255)
 
-class MQTT(BaseModel):
+class MQTT(StrictModel):
     host: str = 'mqtt-broker'
     port: int = 1883
     username: str = 'printrelay'
@@ -35,10 +38,10 @@ class MQTT(BaseModel):
     client_id: str = 'printrelay-vm-01'
     topic_prefix: str = 'bambuddy'
 
-class Storage(BaseModel):
+class Storage(StrictModel):
     sqlite_path: str = '/var/lib/printrelay/printrelay.sqlite3'
 
-class Config(BaseModel):
+class Config(StrictModel):
     schema_version: Literal[1] = 1
     mode: Literal['observe', 'armed'] = 'observe'
     timezone: str = 'Asia/Singapore'

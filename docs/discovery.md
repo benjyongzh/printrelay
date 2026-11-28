@@ -6,4 +6,4 @@
 - Existing stacks use `/opt/stacks/<name>` and `/opt/shared/compose.sh`; Caddy and Homepage share the external `home-server` bridge. AdGuard has an existing API and local rewrites.
 - Caddy LAN address: 192.168.0.240. New web services are reached through Caddy. The broker has no published port.
 - No existing Bambuddy, Mosquitto or PrintRelay containers or stack directories were found before deployment.
-- Printer serial/LAN access, exhaust plug identity and WLED device identity are unconfirmed. The application remains in observe mode with mock device mappings.
+- Printer serial/LAN access remain unconfirmed. The user confirmed that neither the exhaust smart plug nor WLED controller is installed yet. The application remains in observe mode with mock device mappings.
