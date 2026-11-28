@@ -22,6 +22,7 @@ from .drivers import MockPlug, TasmotaHTTPPlug, TasmotaMQTTPlug, WLED
 UTC = timezone.utc
 CONFIG_PATH = os.getenv('PRINTRELAY_CONFIG', '/etc/printrelay/config.yaml')
 ADMIN_FILE = os.getenv('PRINTRELAY_ADMIN_HASH_FILE', '/run/secrets/admin_hash')
+ADMIN_USERNAME = os.getenv('PRINTRELAY_ADMIN_USERNAME', 'admin')
 
 class Engine:
     def __init__(self):
@@ -218,7 +219,7 @@ def authorized_header(header: str) -> bool:
         username, password = base64.b64decode(encoded).decode().split(':',1)
         iterations, salt, expected = Path(ADMIN_FILE).read_text().strip().split('$')
         actual = hashlib.pbkdf2_hmac('sha256', password.encode(), bytes.fromhex(salt), int(iterations))
-        return scheme.lower() == 'basic' and secrets.compare_digest(username,'admin') and hmac.compare_digest(actual,bytes.fromhex(expected))
+        return scheme.lower() == 'basic' and secrets.compare_digest(username, ADMIN_USERNAME) and hmac.compare_digest(actual,bytes.fromhex(expected))
     except Exception:
         return False
 
