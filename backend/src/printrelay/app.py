@@ -10,7 +10,7 @@ from dataclasses import asdict
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from contextlib import asynccontextmanager
-from fastapi import FastAPI, HTTPException, Request, Depends
+from fastapi import FastAPI, HTTPException, Request, Depends, WebSocket, WebSocketDisconnect
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, ConfigDict, Field
@@ -211,20 +211,23 @@ async def lifespan(app):
 
 app = FastAPI(title='PrintRelay', lifespan=lifespan)
 
-def auth(request: Request):
-    if request.method not in ('GET', 'HEAD'):
-        origin = request.headers.get('origin')
-        if origin != f'https://{request.headers.get("host")}':
-            raise HTTPException(403, 'invalid origin')
-    header = request.headers.get('authorization', '')
+def authorized_header(header: str) -> bool:
     import base64
     try:
         scheme, encoded = header.split(' ',1)
         username, password = base64.b64decode(encoded).decode().split(':',1)
         iterations, salt, expected = Path(ADMIN_FILE).read_text().strip().split('$')
         actual = hashlib.pbkdf2_hmac('sha256', password.encode(), bytes.fromhex(salt), int(iterations))
-        if scheme.lower() == 'basic' and secrets.compare_digest(username,'admin') and hmac.compare_digest(actual,bytes.fromhex(expected)): return
-    except Exception: pass
+        return scheme.lower() == 'basic' and secrets.compare_digest(username,'admin') and hmac.compare_digest(actual,bytes.fromhex(expected))
+    except Exception:
+        return False
+
+def auth(request: Request):
+    if request.method not in ('GET', 'HEAD'):
+        origin = request.headers.get('origin')
+        if origin != f'https://{request.headers.get("host")}':
+            raise HTTPException(403, 'invalid origin')
+    if authorized_header(request.headers.get('authorization', '')): return
     raise HTTPException(401, 'authentication required', headers={'WWW-Authenticate':'Basic realm="PrintRelay"'})
 
 @app.get('/health/live')
@@ -240,6 +243,21 @@ async def snapshot():
             'printers':{id:{'activity':s.activity,'progress':s.progress,'last_live':s.last_live,'cooldown_until':s.cooldown_until,'recovery_until':s.recovery_until,'fault':s.fault} for id,s in engine.states.items()},
             'exhausts':{id:{'desired_on':engine.desired[id],'observed_on':engine.observed[id],'override':engine.overrides[id],'override_until':engine.force_off_until[id],'error':engine.errors.get(id)} for id in engine.plugs},
             'events':[{'at':at,'kind':kind,'detail':detail} for at,kind,detail in engine.db.execute('select at,kind,detail from events order by id desc limit 50')]}
+
+@app.websocket('/api/v1/ws')
+async def stream(websocket: WebSocket):
+    origin = websocket.headers.get('origin')
+    host = websocket.headers.get('host')
+    if origin != f'https://{host}' or not authorized_header(websocket.headers.get('authorization', '')):
+        await websocket.close(code=1008)
+        return
+    await websocket.accept()
+    try:
+        while True:
+            await websocket.send_json(await snapshot())
+            await asyncio.sleep(3)
+    except WebSocketDisconnect:
+        pass
 
 @app.get('/api/v1/config', dependencies=[Depends(auth)])
 async def get_config():

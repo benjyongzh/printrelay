@@ -25,7 +25,13 @@ function App(){
       setError('');
     } catch(e){setError(String(e))}
   }
-  useEffect(()=>{refresh();const timer=setInterval(refresh,3000);return()=>clearInterval(timer)},[]);
+  useEffect(()=>{
+    refresh();
+    const timer=setInterval(refresh,3000);
+    const socket=new WebSocket(`wss://${window.location.host}/api/v1/ws`);
+    socket.onmessage=event=>{try{setData(JSON.parse(event.data) as Snapshot)}catch{}};
+    return()=>{clearInterval(timer);socket.close()};
+  },[]);
   async function command(id:string,action:string,body?:unknown){
     try {
       const response=await fetch(`/api/v1/exhausts/${encodeURIComponent(id)}/${action}`,{
