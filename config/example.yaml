@@ -17,6 +17,7 @@ printers:
 exhausts:
   - id: exhaust_main
     driver: mock
+    topic: null                 # confirmed Tasmota FullTopic device name when used
     cooldown_seconds: 1800
     stale_after_seconds: 120
     idle_confirmation_seconds: 10

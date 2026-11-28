@@ -2,7 +2,7 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Literal
 import yaml
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 class StrictModel(BaseModel):
     model_config = ConfigDict(extra='forbid')
@@ -16,12 +16,29 @@ class Printer(StrictModel):
 
 class Exhaust(StrictModel):
     id: str
-    driver: Literal['mock', 'tasmota_http'] = 'mock'
+    driver: Literal['mock', 'tasmota_http', 'tasmota_mqtt'] = 'mock'
     host: str | None = None
+    topic: str | None = None
     cooldown_seconds: int = Field(1800, ge=0, le=86400)
     stale_after_seconds: int = Field(120, ge=10, le=3600)
     idle_confirmation_seconds: int = Field(10, ge=0, le=3600)
     recovery_cooldown_seconds: int = Field(1800, ge=0, le=86400)
+
+    @field_validator('topic')
+    @classmethod
+    def valid_topic(cls, value):
+        import re
+        if value is not None and not re.fullmatch(r'[A-Za-z0-9_-]{1,64}', value):
+            raise ValueError('Tasmota topic must be one device segment')
+        return value
+
+    @model_validator(mode='after')
+    def driver_endpoint(self):
+        if self.driver == 'tasmota_mqtt' and not self.topic:
+            raise ValueError('Tasmota MQTT requires a confirmed topic')
+        if self.driver == 'tasmota_http' and not self.host:
+            raise ValueError('Tasmota HTTP requires a confirmed host')
+        return self
 
 class Indicator(StrictModel):
     id: str
@@ -63,7 +80,7 @@ class Config(StrictModel):
             if printer.exhaust_id not in fans or (printer.indicator_id and printer.indicator_id not in leds):
                 raise ValueError('unknown device reference')
         if self.mode == 'armed':
-            if any(x.driver == 'mock' or not x.host for x in self.exhausts):
+            if any(x.driver == 'mock' or (x.driver == 'tasmota_mqtt' and not x.topic) or (x.driver == 'tasmota_http' and not x.host) for x in self.exhausts):
                 raise ValueError('armed mode requires a confirmed real exhaust driver and host')
             if any(x.serial.startswith('REPLACE_') for x in self.printers):
                 raise ValueError('armed mode requires confirmed printer serials')

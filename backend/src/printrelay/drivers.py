@@ -38,3 +38,96 @@ class WLED:
         async with httpx.AsyncClient(timeout=3) as client:
             r = await client.post(self.base + '/json/state', json=payload)
             r.raise_for_status()
+
+class TasmotaMQTTPlug:
+    """Default FullTopic layout: cmnd/{topic}/POWER and stat/{topic}/POWER or RESULT.
+
+    Each query uses a clean MQTT session, so no OFF command can be replayed after
+    reconnect. Commands are never retained; the matching status is required.
+    """
+    def __init__(self, broker, topic: str):
+        import re
+        if not topic or not re.fullmatch(r'[A-Za-z0-9_-]{1,64}', topic):
+            raise ValueError('Tasmota topic must be a single device name')
+        self.broker = broker
+        self.topic = topic
+        self._state = None
+        self._observed_at = 0.0
+
+    @staticmethod
+    def _parse_state(topic: str, payload: bytes) -> bool | None:
+        import json
+        if len(payload) > 4096: return None
+        try:
+            if topic.endswith('/RESULT'):
+                value = json.loads(payload).get('POWER')
+            else:
+                value = payload.decode('ascii')
+            if value == 'ON': return True
+            if value == 'OFF': return False
+        except (ValueError, UnicodeError, AttributeError): pass
+        return None
+
+    def _exchange(self, command: str) -> bool:
+        import threading
+        import paho.mqtt.client as mqtt
+        from pathlib import Path
+        ready = threading.Event()
+        answer = threading.Event()
+        result = {'error': None, 'state': None}
+        cfg = self.broker
+        client = mqtt.Client(mqtt.CallbackAPIVersion.VERSION2,
+                             client_id=f'printrelay-plug-{self.topic}', clean_session=True)
+        client.username_pw_set(cfg.username, Path(cfg.password_file).read_text().strip())
+        def on_connect(c, userdata, flags, reason, properties):
+            if reason != 0:
+                result['error'] = f'MQTT connection rejected: {reason}'
+                ready.set()
+                return
+            c.subscribe(f'stat/{self.topic}/#', qos=1)
+        def on_subscribe(c, userdata, mid, reason_codes, properties):
+            if any(code.is_failure for code in reason_codes):
+                result['error'] = 'MQTT status subscription denied'
+                ready.set()
+                return
+            ready.set()
+            c.publish(f'cmnd/{self.topic}/POWER', command, qos=1, retain=False)
+        def on_message(c, userdata, message):
+            if message.retain:
+                return
+            state = self._parse_state(message.topic, message.payload)
+            if state is not None:
+                result['state'] = state
+                answer.set()
+        client.on_connect = on_connect
+        client.on_subscribe = on_subscribe
+        client.on_message = on_message
+        client.connect_async(cfg.host, cfg.port)
+        client.loop_start()
+        try:
+            if not ready.wait(5): raise TimeoutError('MQTT connection timed out')
+            if result['error']: raise RuntimeError(result['error'])
+            if not answer.wait(5): raise TimeoutError('Tasmota relay state unconfirmed')
+            return result['state']
+        finally:
+            client.disconnect()
+            client.loop_stop()
+
+    async def set_power(self, on: bool):
+        import asyncio,time
+        state = await asyncio.to_thread(self._exchange, 'ON' if on else 'OFF')
+        if state is not on: raise RuntimeError('Tasmota relay acknowledgement mismatch')
+        await asyncio.sleep(0.5)
+        confirmed = await asyncio.to_thread(self._exchange, '')
+        if confirmed is not on: raise RuntimeError('Tasmota relay readback mismatch')
+        self._state = confirmed
+        self._observed_at = time.monotonic()
+
+    async def get_state(self):
+        import asyncio,time
+        if self._state is not None and time.monotonic() - self._observed_at < 10:
+            return self._state
+        state = await asyncio.to_thread(self._exchange, '')
+        self._state = state
+        self._observed_at = time.monotonic()
+        return state

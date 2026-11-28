@@ -17,7 +17,7 @@ from pydantic import BaseModel, ConfigDict, Field
 import paho.mqtt.client as mqtt
 from .config import load, Config
 from .domain import PrinterState, normalize
-from .drivers import MockPlug, TasmotaHTTPPlug, WLED
+from .drivers import MockPlug, TasmotaHTTPPlug, TasmotaMQTTPlug, WLED
 
 UTC = timezone.utc
 CONFIG_PATH = os.getenv('PRINTRELAY_CONFIG', '/etc/printrelay/config.yaml')
@@ -37,7 +37,12 @@ class Engine:
                 for key, value in json.loads(data).items(): setattr(exhaust, key, value)
         self.config = Config.model_validate(self.config.model_dump())
         self.states = {p.id: PrinterState() for p in self.config.printers}
-        self.plugs = {e.id: MockPlug() if e.driver == 'mock' else TasmotaHTTPPlug(e.host) for e in self.config.exhausts}
+        self.plugs = {
+            e.id: MockPlug() if e.driver == 'mock' else
+            TasmotaHTTPPlug(e.host) if e.driver == 'tasmota_http' else
+            TasmotaMQTTPlug(self.config.mqtt, e.topic)
+            for e in self.config.exhausts
+        }
         self.leds = {i.id: WLED(i.host, i.led_count, i.brightness) for i in self.config.indicators if i.driver == 'wled'}
         self.last_led = {}
         self.desired = {e.id: True for e in self.config.exhausts}
