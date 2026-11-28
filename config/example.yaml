@@ -1,0 +1,30 @@
+schema_version: 1
+mode: observe
+timezone: Asia/Singapore
+mqtt:
+  host: mqtt-broker
+  port: 1883
+  username: printrelay
+  password_file: /run/secrets/mqtt_password
+  client_id: printrelay-vm-01
+  topic_prefix: bambuddy
+printers:
+  - id: p1s
+    name: Bambu P1S
+    serial: REPLACE_WITH_CONFIRMED_SERIAL
+    exhaust_id: exhaust_main
+    indicator_id: indicator_main
+exhausts:
+  - id: exhaust_main
+    driver: mock
+    cooldown_seconds: 1800
+    stale_after_seconds: 120
+    idle_confirmation_seconds: 10
+    recovery_cooldown_seconds: 1800
+indicators:
+  - id: indicator_main
+    driver: mock
+    led_count: 60
+    brightness: 128
+storage:
+  sqlite_path: /var/lib/printrelay/printrelay.sqlite3

@@ -1,0 +1,11 @@
+# Acceptance status
+
+- [x] Existing VM stack layout discovered and preserved.
+- [x] Requested PrintRelay Git remote cloned into the ordinary user's home.
+- [x] Independent authenticated Mosquitto, Bambuddy and observe-only PrintRelay containers deployed under `/opt/stacks`. Wrong and anonymous MQTT logins and unauthorized publish were denied; retained test survived broker restart and was cleared.
+- [x] Caddy, Homepage `3d-printing` group, and AdGuard names configured and queried live. PrintRelay HTTPS API returned 200 with credentials and 401 without; foreign Origin returned 403.
+- [x] Synthetic lifecycle tests: 10 pytest cases passed; FORCE_ON persisted across restart and was returned to AUTO in observe mode.
+- [ ] Real printer and Bambuddy MQTT payloads observed: printer credentials and serial unavailable.
+- [ ] Physical exhaust plug and WLED tested: device identities unavailable.
+- [ ] Automatic armed mode and short-print lifecycle: blocked by physical validation.
+- [ ] Reboot recovery: shared VM was not rebooted.

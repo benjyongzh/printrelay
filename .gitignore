@@ -1,0 +1,13 @@
+.env
+.env.*
+!.env.example
+__pycache__/
+.pytest_cache/
+node_modules/
+frontend/dist/
+*.sqlite3
+*.sqlite3-*
+*.log
+*.key
+*.pem
+config/local.yaml

@@ -1,2 +1,9 @@
-# printrelay
-using MQTT from a 3D printer to control other peripherals
+# PrintRelay
+
+A local exhaust and lighting controller driven by Bambuddy MQTT telemetry. The deployed instance is in **observe mode** until the printer, exhaust-only plug and WLED device are confirmed.
+
+Source: `git@github.com:benjyongzh/printrelay.git`. Deployment uses the home server's `/opt/stacks` convention. See [operations](docs/operations.md), [discovery](docs/discovery.md), [MQTT contract](docs/mqtt-contract.md), and [acceptance](docs/acceptance.md).
+
+The dashboard is at `https://printrelay.home.arpa` and uses HTTP Basic authentication over Caddy's local TLS. The application never controls the printer or switches its mains supply. Unknown or stale telemetry demands exhaust ON once a real device is armed.
+
+Development: `docker build -t printrelay:local .`; `docker run --rm -u 0 -v "$PWD:/src" -w /src/backend --entrypoint sh printrelay:local -c 'pip install -q pytest==8.4.1 && pytest -q'`.
