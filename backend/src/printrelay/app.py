@@ -12,6 +12,7 @@ from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, ConfigDict, Field
 import paho.mqtt.client as mqtt
+import httpx
 from .config import load, Config
 from .domain import PrinterState, normalize
 from .drivers import MockPlug, TasmotaHTTPPlug, TasmotaMQTTPlug, WLED
@@ -69,7 +70,18 @@ class Engine:
                 s.fault = 'restart: awaiting fresh telemetry'
         self.mqtt_connected = False
         self.source_online = None
+        self.bambuddy_reachable = None
         self.client = None
+
+    async def probe_bambuddy(self):
+        async with httpx.AsyncClient(timeout=3, trust_env=False) as client:
+            while True:
+                try:
+                    response = await client.get(os.getenv('BAMBUDDY_HEALTH_URL', 'http://bambuddy:8000/health'))
+                    self.bambuddy_reachable = response.status_code == 200
+                except httpx.HTTPError:
+                    self.bambuddy_reachable = False
+                await asyncio.sleep(15)
 
     def event(self, kind, detail):
         self.db.execute('insert into events(at,kind,detail) values(?,?,?)', (datetime.now(UTC).isoformat(), kind, detail))
@@ -204,8 +216,10 @@ async def lifespan(app):
     try: engine.start_mqtt(loop)
     except Exception as exc: engine.event('mqtt_start_error', type(exc).__name__)
     task = asyncio.create_task(engine.tick())
+    source_task = asyncio.create_task(engine.probe_bambuddy())
     yield
     task.cancel()
+    source_task.cancel()
     if engine.client: engine.client.loop_stop()
     engine.db.close()
 
@@ -265,6 +279,7 @@ def ready(): return {'status':'observe' if engine.config.mode == 'observe' else 
 async def snapshot():
     now = datetime.now(UTC)
     return {'mode':engine.config.mode,'mqtt_connected':engine.mqtt_connected,'source_online':engine.source_online,
+            'bambuddy_reachable':engine.bambuddy_reachable,
             'printers':{id:{'activity':s.activity,'progress':s.progress,'last_live':s.last_live,'cooldown_until':s.cooldown_until,'recovery_until':s.recovery_until,'fault':s.fault} for id,s in engine.states.items()},
             'exhausts':{id:{'desired_on':engine.desired[id],'observed_on':engine.observed[id],'override':engine.overrides[id],'override_until':engine.force_off_until[id],'error':engine.errors.get(id)} for id in engine.plugs},
             'events':[{'at':at,'kind':kind,'detail':detail} for at,kind,detail in engine.db.execute('select at,kind,detail from events order by id desc limit 50')]}

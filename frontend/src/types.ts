@@ -20,6 +20,7 @@ export type Snapshot = {
   mode: 'observe' | 'armed';
   mqtt_connected: boolean;
   source_online: boolean | null;
+  bambuddy_reachable: boolean | null;
   printers: Record<string, Printer>;
   exhausts: Record<string, Exhaust>;
   events: Event[];
